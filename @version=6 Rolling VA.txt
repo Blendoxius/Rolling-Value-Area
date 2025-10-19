@@ -1,0 +1,212 @@
+//@version=6
+indicator("Rolling Volume Area Indicator", overlay=true, max_bars_back=500)
+
+// ============================================
+// EINGABEPARAMETER
+// ============================================
+lookbackPeriods = input.int(24, "Lookback Perioden (Volume Profile Window)", minval=5, maxval=200, tooltip="Anzahl der Kerzen für die Volume Profile Berechnung")
+valueAreaPercent = input.float(70, "Value Area Prozent", minval=10, maxval=90, step=5, tooltip="Prozentsatz des Volumens innerhalb der Value Area (typisch: 70%)")
+averagePeriods = input.int(20, "Glättungs-Perioden (SMA)", minval=1, maxval=100, tooltip="Anzahl der Perioden für den gleitenden Durchschnitt der VAH/VAL")
+priceGridSize = input.int(30, "Preis-Grid Auflösung", minval=10, maxval=100, tooltip="Anzahl der Preis-Levels für Volume Profile Berechnung (höher = genauer aber langsamer)")
+
+// Visualisierung Optionen
+showVAH = input.bool(true, "Zeige VAH (Value Area High)", group="Anzeige")
+showVAL = input.bool(true, "Zeige VAL (Value Area Low)", group="Anzeige")
+showPOC = input.bool(true, "Zeige POC (Point of Control)", group="Anzeige")
+showFill = input.bool(true, "Fülle Value Area", group="Anzeige")
+showRawValues = input.bool(false, "Zeige ungefilterte Werte", group="Anzeige")
+
+// Farben
+vahColor = input.color(color.new(color.red, 0), "VAH Farbe", group="Farben")
+valColor = input.color(color.new(color.green, 0), "VAL Farbe", group="Farben")
+pocColor = input.color(color.new(color.blue, 0), "POC Farbe", group="Farben")
+fillColor = input.color(color.new(color.purple, 85), "Füll-Farbe", group="Farben")
+
+// ============================================
+// VOLUME PROFILE BERECHNUNG
+// ============================================
+
+// Funktion zur Berechnung von VAH, VAL und POC
+calculateVolumeArea(lookback, vaPercent, gridSize) =>
+    // Arrays für Preis-Levels und Volumen
+    var array<float> priceLevels = array.new<float>()
+    var array<float> volumeAtPrice = array.new<float>()
+    
+    array.clear(priceLevels)
+    array.clear(volumeAtPrice)
+    
+    // Finde höchsten und niedrigsten Preis im Lookback-Fenster
+    float highestPrice = high
+    float lowestPrice = low
+    
+    for i = 0 to lookback - 1
+        if bar_index - i >= 0
+            highestPrice := math.max(highestPrice, high[i])
+            lowestPrice := math.min(lowestPrice, low[i])
+    
+    // Erstelle Preis-Grid
+    float priceRange = highestPrice - lowestPrice
+    float priceStep = priceRange / gridSize
+    
+    // Initialisiere Grid
+    if priceStep > 0
+        for i = 0 to gridSize
+            array.push(priceLevels, lowestPrice + (i * priceStep))
+            array.push(volumeAtPrice, 0.0)
+        
+        // Verteile Volumen auf Preis-Levels
+        for i = 0 to lookback - 1
+            if bar_index - i >= 0
+                float candleHigh = high[i]
+                float candleLow = low[i]
+                float candleVolume = volume[i]
+                
+                // Finde betroffene Preis-Levels
+                for j = 0 to gridSize
+                    float levelPrice = array.get(priceLevels, j)
+                    
+                    // Wenn Preis-Level innerhalb der Kerze liegt
+                    if levelPrice >= candleLow and levelPrice <= candleHigh
+                        float currentVol = array.get(volumeAtPrice, j)
+                        array.set(volumeAtPrice, j, currentVol + candleVolume / gridSize)
+        
+        // Berechne Gesamt-Volumen
+        float totalVolume = 0.0
+        for i = 0 to array.size(volumeAtPrice) - 1
+            totalVolume += array.get(volumeAtPrice, i)
+        
+        // Finde POC (Point of Control - Level mit höchstem Volumen)
+        float pocPrice = 0.0
+        float maxVolume = 0.0
+        int pocIndex = 0
+        
+        for i = 0 to array.size(volumeAtPrice) - 1
+            float vol = array.get(volumeAtPrice, i)
+            if vol > maxVolume
+                maxVolume := vol
+                pocPrice := array.get(priceLevels, i)
+                pocIndex := i
+        
+        // Erstelle sortierte Arrays nach Volumen
+        var array<int> sortedIndices = array.new<int>()
+        array.clear(sortedIndices)
+        
+        for i = 0 to array.size(volumeAtPrice) - 1
+            array.push(sortedIndices, i)
+        
+        // Bubble Sort nach Volumen (absteigend)
+        for i = 0 to array.size(sortedIndices) - 2
+            for j = 0 to array.size(sortedIndices) - 2 - i
+                int idx1 = array.get(sortedIndices, j)
+                int idx2 = array.get(sortedIndices, j + 1)
+                
+                if array.get(volumeAtPrice, idx1) < array.get(volumeAtPrice, idx2)
+                    array.set(sortedIndices, j, idx2)
+                    array.set(sortedIndices, j + 1, idx1)
+        
+        // Berechne Value Area
+        float targetVolume = totalVolume * (vaPercent / 100.0)
+        float accumulatedVolume = 0.0
+        float vahPrice = lowestPrice
+        float valPrice = highestPrice
+        
+        var array<bool> inValueArea = array.new<bool>()
+        array.clear(inValueArea)
+        for i = 0 to gridSize
+            array.push(inValueArea, false)
+        
+        // Akkumuliere Volumen bis Target erreicht ist
+        for i = 0 to array.size(sortedIndices) - 1
+            int idx = array.get(sortedIndices, i)
+            accumulatedVolume += array.get(volumeAtPrice, idx)
+            array.set(inValueArea, idx, true)
+            
+            if accumulatedVolume >= targetVolume
+                break
+        
+        // Finde VAH und VAL
+        for i = 0 to array.size(inValueArea) - 1
+            if array.get(inValueArea, i)
+                float priceLevel = array.get(priceLevels, i)
+                vahPrice := math.max(vahPrice, priceLevel)
+                valPrice := math.min(valPrice, priceLevel)
+        
+        [vahPrice, valPrice, pocPrice]
+    else
+        [close, close, close]
+
+// ============================================
+// BERECHNUNG
+// ============================================
+
+// Berechne aktuelle VAH, VAL, POC
+[rawVAH, rawVAL, rawPOC] = calculateVolumeArea(lookbackPeriods, valueAreaPercent, priceGridSize)
+
+// Glättung über gewählte Perioden
+smoothVAH = ta.sma(rawVAH, averagePeriods)
+smoothVAL = ta.sma(rawVAL, averagePeriods)
+smoothPOC = ta.sma(rawPOC, averagePeriods)
+
+// Wähle welche Werte angezeigt werden sollen
+displayVAH = showRawValues ? rawVAH : smoothVAH
+displayVAL = showRawValues ? rawVAL : smoothVAL
+displayPOC = showRawValues ? rawPOC : smoothPOC
+
+// ============================================
+// VISUALISIERUNG
+// ============================================
+
+// Plotte VAH
+plotVAH = plot(showVAH ? displayVAH : na, "Value Area High", color=vahColor, linewidth=2, style=plot.style_line)
+
+// Plotte VAL
+plotVAL = plot(showVAL ? displayVAL : na, "Value Area Low", color=valColor, linewidth=2, style=plot.style_line)
+
+// Plotte POC
+plot(showPOC ? displayPOC : na, "Point of Control", color=pocColor, linewidth=2, style=plot.style_line)
+
+// Fülle Value Area
+fill(plotVAH, plotVAL, color=showFill ? fillColor : na, title="Value Area Fill")
+
+// ============================================
+// ALERTS
+// ============================================
+
+// Preis durchbricht VAH nach oben
+vahBreakUp = ta.crossover(close, displayVAH)
+vahBreakDown = ta.crossunder(close, displayVAH)
+
+// Preis durchbricht VAL
+valBreakDown = ta.crossunder(close, displayVAL)
+valBreakUp = ta.crossover(close, displayVAL)
+
+// Alert Conditions
+alertcondition(vahBreakUp, title="Preis über VAH", message="Preis hat Value Area High durchbrochen (bullish)")
+alertcondition(vahBreakDown, title="Preis unter VAH", message="Preis ist unter Value Area High gefallen")
+alertcondition(valBreakDown, title="Preis unter VAL", message="Preis hat Value Area Low durchbrochen (bearish)")
+alertcondition(valBreakUp, title="Preis über VAL", message="Preis ist über Value Area Low gestiegen")
+
+// ============================================
+// INFORMATIONS-TABELLE (Optional)
+// ============================================
+
+if barstate.islast
+    var table infoTable = table.new(position.top_right, 2, 6, border_width=1)
+    
+    table.cell(infoTable, 0, 0, "Metrik", bgcolor=color.new(color.gray, 70), text_color=color.white)
+    table.cell(infoTable, 1, 0, "Wert", bgcolor=color.new(color.gray, 70), text_color=color.white)
+    
+    table.cell(infoTable, 0, 1, "VAH", text_color=vahColor)
+    table.cell(infoTable, 1, 1, str.tostring(displayVAH, format.mintick), text_color=vahColor)
+    
+    table.cell(infoTable, 0, 2, "POC", text_color=pocColor)
+    table.cell(infoTable, 1, 2, str.tostring(displayPOC, format.mintick), text_color=pocColor)
+    
+    table.cell(infoTable, 0, 3, "VAL", text_color=valColor)
+    table.cell(infoTable, 1, 3, str.tostring(displayVAL, format.mintick), text_color=valColor)
+    
+    table.cell(infoTable, 0, 4, "VA Range", text_color=color.white)
+    table.cell(infoTable, 1, 4, str.tostring(displayVAH - displayVAL, format.mintick), text_color=color.white)
+    
+    table.cell(infoTable, 0, 5, "Lookback", text_color=color.white)
+    table.cell(infoTable, 1, 5, str.tostring(lookbackPeriods) + " bars", text_color=color.white)
